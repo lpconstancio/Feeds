@@ -1,56 +1,224 @@
 <!doctype html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
 <title>Baby Log</title>
+<meta name="color-scheme" content="light" id="metaScheme">
+<meta name="theme-color" content="#FBF6EE" id="metaColor">
+<script>
+/* ===== LOGIC START ===== */
+/* ---------- 0. Pure logic ----------
+   Functions here never touch the page or storage, so tests/logic.test.mjs can run them in Node.
+   This block sits in <head> so the theme is set before the page paints (no white flash at night). */
+function pad(n){ return String(n).padStart(2, '0'); }
+function dayKey(t){ var d = new Date(t); return d.getFullYear() + '-' + (d.getMonth()+1) + '-' + d.getDate(); }
+
+/* Turns file text into a list of {type, start, min, ml}. Reads CSV (and the older JSON backup). */
+function parseBackup(text){
+  text = text.replace(/^﻿/, '').trim();
+  if(text.charAt(0) === '{' || text.charAt(0) === '['){
+    var data = JSON.parse(text);
+    return (Array.isArray(data) ? data : data.entries).map(function(e){ return {type: e.type, start: e.start, min: e.min, ml: e.ml}; });
+  }
+  var lines = text.split(/\r?\n/).filter(function(l){ return l.trim(); });
+  var sep = lines[0].indexOf(';') > -1 ? ';' : ',';
+  var head = lines[0].toLowerCase().split(sep).map(function(h){ return h.trim(); });
+  var col = {}; ['date','time','type','minutes','ml'].forEach(function(n){ col[n] = head.indexOf(n); });
+  if(col.date < 0 || col.time < 0 || col.type < 0) throw new Error('missing columns');
+  return lines.slice(1).map(function(l){
+    var c = l.split(sep).map(function(x){ return x.trim(); });
+    var d = c[col.date].split('-').map(Number), t = c[col.time].split(':').map(Number);
+    return {type: c[col.type].toLowerCase(), start: new Date(d[0], d[1]-1, d[2], t[0], t[1]).getTime(),
+            min: col.minutes > -1 ? c[col.minutes] : 0, ml: col.ml > -1 ? c[col.ml] : 0};
+  });
+}
+
+/* Entries are matched by type + minute, so importing the same file twice adds nothing. */
+function entryKey(e){ return e.type + '|' + Math.floor(e.start / 60000); }
+
+/* Theme follows the clock: light 7:00–19:59, dark 20:00–6:59. */
+function autoTheme(ms){ var h = new Date(ms).getHours(); return h >= 7 && h < 20 ? 'light' : 'dark'; }
+function nextSwitch(ms){
+  var d = new Date(ms), seven = new Date(d), eight = new Date(d);
+  seven.setHours(7, 0, 0, 0); eight.setHours(20, 0, 0, 0);
+  if(ms < seven.getTime()) return seven.getTime();
+  if(ms < eight.getTime()) return eight.getTime();
+  seven.setDate(seven.getDate() + 1); return seven.getTime();
+}
+/* A manual choice ({theme, until}) wins only until the next automatic switch. */
+function activeTheme(override, ms){ return override && ms < override.until ? override.theme : autoTheme(ms); }
+
+/* Today's totals for the summary card: nursing minutes, ml pumped, ml water. */
+function todayTotals(entries, ms){
+  var t = {min: 0, pump: 0, water: 0}, key = dayKey(ms);
+  entries.forEach(function(e){
+    if(dayKey(e.start) !== key) return;
+    if(e.type === 'left' || e.type === 'right') t.min += Number(e.min) || 0;
+    else if(e.type === 'pump') t.pump += Number(e.ml) || 0;
+    else if(e.type === 'water') t.water += Number(e.ml) || 0;
+  });
+  return t;
+}
+/* Last nursing feed: which side, minutes since it ended, and which side to start next.
+   One breast only -> start with the other one. Both breasts in a row (the second started up to
+   SAME_FEED_MIN after the first ended) -> start with the last one, it should have more milk.
+   `prev` is the first breast of that pair, or null. */
+var SAME_FEED_MIN = 30;
+function lastFeed(entries, ms){
+  var feeds = entries.filter(function(e){ return e.type === 'left' || e.type === 'right'; })
+    .sort(function(a, b){ return a.start - b.start; });
+  if(!feeds.length) return null;
+  var last = feeds[feeds.length - 1], before = feeds[feeds.length - 2];
+  var end = function(e){ return e.start + (Number(e.min) || 0) * 60000; };
+  var pair = before && before.type !== last.type && last.start - end(before) <= SAME_FEED_MIN * 60000;
+  return {side: last.type, ago: Math.max(0, Math.round((ms - end(last)) / 60000)),
+          next: pair ? last.type : (last.type === 'left' ? 'right' : 'left'), prev: pair ? before.type : null};
+}
+function fmtAgo(min){ return min < 60 ? min + ' min' : Math.floor(min / 60) + 'h' + pad(min % 60); }
+
+/* Edit sheet: keep only the fields that make sense for the type, as numbers. */
+function normalizeEntry(e){
+  var min = Number(e.min) || 0, ml = Number(e.ml) || 0;
+  if(e.type === 'left' || e.type === 'right') ml = 0;
+  if(e.type === 'water') min = 0;
+  e.min = min; e.ml = ml; return e;
+}
+/* Charts: local midnight of each day in the period, oldest first, last one is today. */
+function dayStarts(days, ms){
+  var out = [];
+  for(var i = days - 1; i >= 0; i--){ var d = new Date(ms); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - i); out.push(d.getTime()); }
+  return out;
+}
+/* [day][type] totals of `field` ('min' or 'ml'); an entry counts on the day it started. */
+function sumByDay(entries, types, field, days, ms){
+  var starts = dayStarts(days, ms), idx = {};
+  starts.forEach(function(s, i){ idx[dayKey(s)] = i; });
+  var out = starts.map(function(){ return types.map(function(){ return 0; }); });
+  entries.forEach(function(e){
+    var d = idx[dayKey(e.start)], t = types.indexOf(e.type);
+    if(d !== undefined && t > -1) out[d][t] += Number(e[field]) || 0;
+  });
+  return out;
+}
+/* One point per nursing feed in the period: day index and start hour (14:30 -> 14.5). */
+function feedPoints(entries, days, ms){
+  var starts = dayStarts(days, ms), idx = {};
+  starts.forEach(function(s, i){ idx[dayKey(s)] = i; });
+  return entries.filter(function(e){
+    return (e.type === 'left' || e.type === 'right') && idx[dayKey(e.start)] !== undefined;
+  }).map(function(e){
+    var d = new Date(e.start);
+    return {day: idx[dayKey(e.start)], hour: d.getHours() + d.getMinutes() / 60, type: e.type};
+  });
+}
+
+/* Edit and delete act on the entry object itself, never by id: imported entries can share an id. */
+function updateEntry(entries, target, e){ target.type = e.type; target.start = e.start; target.min = e.min; target.ml = e.ml; return entries; }
+function removeEntry(entries, target){ var i = entries.indexOf(target); if(i > -1) entries.splice(i, 1); return entries; }
+
+/* Returns an error message for the sheet, or null when the entry can be saved. */
+function validateEntry(e){
+  if(!isFinite(e.start)) return 'Escolha a data e a hora';
+  if(e.type === 'left' || e.type === 'right'){
+    if(!(e.min >= 1 && e.min <= 300)) return 'Minutos entre 1 e 300';
+  } else if(!(e.ml > 0)) return 'Indique os ml';
+  return null;
+}
+/* ===== LOGIC END ===== */
+
+/* Set the theme right away, before anything is drawn. */
+var THEME_KEY = 'babylog.theme';
+function readOverride(){ try { return JSON.parse(localStorage.getItem(THEME_KEY)); } catch(e){ return null; } }
+document.documentElement.dataset.theme = activeTheme(readOverride(), Date.now());
+</script>
 <style>
-/* ---------- Look: colours live in variables so dark mode is easy ---------- */
-:root{--bg:#f5f3f0;--card:#fff;--ink:#1f2a37;--mute:#6b7685;--line:#e6e2dc;
-  --left:#e0728f;--right:#4f8fc0;--pump:#7a6bc4;--water:#3aa6a0;--ok:#2e8b57}
-@media(prefers-color-scheme:dark){:root{--bg:#12161c;--card:#1b222b;--ink:#eef1f5;--mute:#98a3b3;--line:#2a333f;
-  --left:#f08aa5;--right:#6db0e3;--pump:#9a8be0;--water:#55c7c0;--ok:#5cc58a}}
+/* ---------- Look: colours live in variables, one set per theme ----------
+   Light = baby pink + cream (7h–20h). Dark = "Cacau rosado" (20h–7h). */
+:root,[data-theme=light]{color-scheme:light;
+  --bg:#FBF6EE;--card:#FFFDF9;--line:#F1E5DC;--ink:#3D2B33;--mute:#6E5763;--hero:#F6D3DC;--accent:#A8475F;
+  --primary:#B9546F;--on-primary:#fff;--soft:#F3E9DF;--on-soft:#7A6470;
+  --left:#EE9FB2;--on-left:#3D2B33;--right:#A9C4E2;--on-right:#2B3440;
+  --pump:#CDBDE8;--on-pump:#352E45;--water:#B9DCD2;--on-water:#27403A;
+  --c-left:#E58AA1;--c-right:#7FA6CF;--c-pump:#A994D6;--c-water:#7FBFAE}
+[data-theme=dark]{color-scheme:dark;
+  --bg:#221A1D;--card:#2C2226;--line:#3A2D32;--ink:#F2E4DE;--mute:#B49AA3;--hero:#3A272E;--accent:#E79AAE;
+  --primary:#E79AAE;--on-primary:#221A1D;--soft:#2C2226;--on-soft:#B49AA3;
+  --left:#8E4D60;--on-left:#FBE9EE;--right:#43607E;--on-right:#E6EEF7;
+  --pump:#5E4F80;--on-pump:#EEE8FA;--water:#3E6A60;--on-water:#E3F3EE;
+  --c-left:#E79AAE;--c-right:#7FA6CF;--c-pump:#B3A3DD;--c-water:#7FC1B0}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;line-height:1.4}
-main{max-width:480px;margin:0 auto;padding:16px 16px 48px}
-h1{font-size:1.4rem;margin:8px 0 16px}
-h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.08em;color:var(--mute);margin:28px 0 10px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px}
-.timer{text-align:center;margin-bottom:12px}
-.timer .t{font-size:2.6rem;font-weight:700;font-variant-numeric:tabular-nums}
-.timer .s{color:var(--mute)}
+body{margin:0;background:var(--bg);color:var(--ink);line-height:1.4;-webkit-tap-highlight-color:transparent;
+  font-family:ui-rounded,"SF Pro Rounded",system-ui,-apple-system,Roboto,sans-serif;transition:background-color .2s,color .2s}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+main{max-width:480px;margin:0 auto;padding:20px 18px 48px}
+h1{font-size:1.65rem;font-weight:700;letter-spacing:-.01em;margin:8px 0 14px}
+h2{font-size:.78rem;text-transform:uppercase;letter-spacing:.08em;color:var(--mute);margin:26px 4px 8px;font-weight:600}
+.card{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:16px}
+.hero{background:var(--hero);border-radius:22px;padding:16px 10px;display:grid;grid-template-columns:repeat(3,1fr);gap:4px;text-align:center}
+.hero b{display:block;font-size:1.75rem;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.hero b small{font-size:.85rem;font-weight:600;color:var(--mute);margin-left:2px}
+.hero > div > span{font-size:.8rem;color:var(--mute)}
+.last{font-size:1rem;color:var(--ink);margin:12px 4px 14px;min-height:44px;display:flex;align-items:center;gap:10px}
+.last #lastText{flex:1}
+.last b{color:var(--accent)}
+.cancel{border:1px solid var(--line);border-radius:999px;background:var(--card);padding:8px 14px;min-height:44px;font-size:.9rem}
+.big{position:relative}
+.big.next::after{content:"próximo";position:absolute;top:8px;right:10px;font-size:.7rem;font-weight:700;
+  padding:2px 8px;border-radius:999px;background:var(--card);color:var(--ink);letter-spacing:.02em}
+.last .clock{font-size:1.25rem;font-weight:700;font-variant-numeric:tabular-nums;color:var(--accent)}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-button{font:inherit;cursor:pointer}
-.big{min-height:64px;border:0;border-radius:14px;color:#fff;font-weight:600;font-size:1rem}
-.big.left{background:var(--left)} .big.right{background:var(--right)}
-.big.pump{background:var(--pump)} .big.water{background:var(--water)}
-.big.active{outline:3px solid var(--ink)}
+button{font:inherit;cursor:pointer;color:inherit}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.big{min-height:72px;border:0;border-radius:20px;font-weight:600;font-size:1rem;transition:transform .12s}
+.big:active{transform:scale(.97)}
+.big.left{background:var(--left);color:var(--on-left)} .big.right{background:var(--right);color:var(--on-right)}
+.big.pump{background:var(--pump);color:var(--on-pump)} .big.water{background:var(--water);color:var(--on-water)}
+.big.active{box-shadow:0 0 0 3px var(--bg),0 0 0 6px var(--accent)}
+.themeBtn{display:block;margin:28px auto 0;border:0;border-radius:999px;padding:12px 20px;min-height:44px;
+  background:var(--soft);color:var(--on-soft);font-size:.9rem}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;text-align:center}
 .stats b{display:block;font-size:1.3rem;font-variant-numeric:tabular-nums}
 .stats span{font-size:.72rem;color:var(--mute)}
-.chart{display:flex;align-items:flex-end;gap:6px;height:120px;padding-top:18px}
-.col{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;min-width:0}
-.bar{width:100%;display:flex;flex-direction:column-reverse;border-radius:6px 6px 0 0;overflow:hidden}
-.val{font-size:.68rem;color:var(--mute);font-variant-numeric:tabular-nums}
-.day{font-size:.7rem;color:var(--mute);margin-top:4px}
+.range{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;background:var(--soft);border-radius:16px;padding:4px;margin-bottom:10px}
+.range button{border:0;background:none;border-radius:12px;min-height:44px;font-weight:600;color:var(--on-soft)}
+.range button[aria-pressed=true]{background:var(--card);color:var(--accent);box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.chartCard{margin-bottom:10px}
+.chartCard h3{margin:0 0 8px;font-size:.95rem;font-weight:600}
+.chartCard svg{display:block;width:100%;height:auto}
+.chartCard svg text{fill:var(--mute);font-family:inherit}
+.chartCard svg .grid{stroke:var(--line);stroke-width:1}
 .legend{font-size:.75rem;color:var(--mute);margin-top:8px}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin:0 4px 0 8px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin:0 5px 0 10px;vertical-align:-1px}
 ul{list-style:none;margin:0;padding:0}
-li{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+li{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
 li:last-child{border:0}
-.tag{width:10px;height:10px;border-radius:50%;flex:none}
+.tag{width:11px;height:11px;border-radius:50%;flex:none}
 li .what{flex:1;min-width:0}
-li small{color:var(--mute);display:block}
-.del{border:0;background:none;color:var(--mute);font-size:1.2rem;padding:4px 8px}
-.form{display:grid;gap:10px;margin-top:10px}
+li small{color:var(--mute);display:block;font-size:.82rem}
+.card.list{padding:4px 16px}
+.edit{border:0;background:none;color:var(--mute);font-size:.88rem;padding:10px 4px 10px 12px;min-height:44px}
+.addBtn{display:block;width:100%;margin-top:10px;min-height:52px;border:1.5px dashed var(--line);border-radius:18px;
+  background:none;color:var(--accent);font-weight:600}
+.sheet{margin:auto auto 0;width:100%;max-width:480px;border:0;border-radius:22px 22px 0 0;
+  padding:22px 18px calc(22px + env(safe-area-inset-bottom));background:var(--card);color:var(--ink);animation:up .22s ease-out}
+.sheet::backdrop{background:rgba(20,10,14,.45)}
+@keyframes up{from{transform:translateY(40px);opacity:0}to{transform:none;opacity:1}}
+.sheet form{display:grid;gap:12px}
+.sheet h3{margin:0 0 2px;font-size:1.15rem}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.err{margin:0;color:var(--accent);font-size:.88rem;min-height:1.2em}
+.ghost{min-height:48px;border:1px solid var(--line);border-radius:16px;background:none}
+.danger{min-height:44px;border:0;background:none;color:var(--accent);font-size:.9rem;text-decoration:underline}
 label{font-size:.85rem;color:var(--mute);display:grid;gap:4px}
-input{font:inherit;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);width:100%}
-.save{min-height:48px;border:0;border-radius:12px;background:var(--ok);color:#fff;font-weight:600}
-.link{font-size:.8rem;word-break:break-all;background:var(--bg);padding:8px;border-radius:8px;margin:4px 0 10px}
-.toast{position:fixed;left:16px;right:16px;bottom:16px;max-width:448px;margin:0 auto;background:var(--ink);color:var(--bg);padding:12px 16px;border-radius:12px;text-align:center}
+input,select{font:inherit;padding:12px;border-radius:14px;border:1px solid var(--line);background:var(--bg);color:var(--ink);width:100%;min-height:48px}
+.save{min-height:48px;border:0;border-radius:16px;background:var(--primary);color:var(--on-primary);font-weight:600}
+.link{font-size:.8rem;word-break:break-all;background:var(--bg);padding:10px;border-radius:12px;margin:4px 0 10px}
+.toast{position:fixed;left:16px;right:16px;bottom:16px;max-width:448px;margin:0 auto;background:var(--ink);color:var(--bg);padding:12px 16px;border-radius:16px;text-align:center}
 .toast[hidden]{display:none}
+.toast button{margin-left:12px;border:0;background:none;color:var(--hero);font-weight:700;text-decoration:underline;min-height:44px;padding:0 6px}
 .empty{color:var(--mute);text-align:center;padding:12px 0}
 </style>
 </head>
@@ -58,68 +226,95 @@ input{font:inherit;padding:12px;border-radius:10px;border:1px solid var(--line);
 <main>
 <h1>Baby Log</h1>
 
-<div class="card timer" id="timerBox" hidden>
-  <div class="s" id="timerSide"></div>
-  <div class="t" id="timerClock">00:00</div>
-</div>
+<section class="hero" aria-label="Resumo de hoje">
+  <div><b><span id="sMin">0</span><small>min</small></b><span>mamada</span></div>
+  <div><b><span id="sPump">0</span><small>ml</small></b><span>extraído</span></div>
+  <div><b><span id="sWater">0</span><small>ml</small></b><span>água</span></div>
+</section>
+<div class="last" id="last"><span id="lastText"></span><button class="cancel" id="bCancel" type="button" hidden>Cancelar</button></div>
 
 <div class="grid">
-  <button class="big left" id="bLeft">Left breast</button>
-  <button class="big right" id="bRight">Right breast</button>
-  <button class="big pump" id="bPump">Pumped milk</button>
-  <button class="big water" id="bWater">+ Water</button>
+  <button class="big left" id="bLeft">Peito esquerdo</button>
+  <button class="big right" id="bRight">Peito direito</button>
+  <button class="big pump" id="bPump">Leite extraído</button>
+  <button class="big water" id="bWater">+ Água</button>
 </div>
 
-<form class="card form" id="pumpForm" hidden>
-  <label>Minutes pumped <input id="pMin" type="number" inputmode="numeric" min="0" placeholder="15"></label>
-  <label>Amount (ml) <input id="pMl" type="number" inputmode="numeric" min="0" placeholder="90"></label>
-  <button class="save" type="submit">Save pumped milk</button>
-</form>
+<h2>Hoje</h2>
+<div class="card list"><ul id="list"></ul></div>
+<button class="addBtn" id="bAdd" type="button">+ Adicionar registro</button>
 
-<h2>Today</h2>
-<div class="card stats">
-  <div><b id="sFeeds">0</b><span>feeds</span></div>
-  <div><b id="sMin">0</b><span>min nursing</span></div>
-  <div><b id="sPump">0</b><span>ml pumped</span></div>
-  <div><b id="sWater">0</b><span>ml water</span></div>
+<dialog class="sheet" id="sheet" aria-labelledby="sheetTitle">
+  <form id="sheetForm" novalidate>
+    <h3 id="sheetTitle">Editar registro</h3>
+    <label>Tipo
+      <select id="fType">
+        <option value="left">Peito esquerdo</option>
+        <option value="right">Peito direito</option>
+        <option value="pump">Leite extraído</option>
+        <option value="water">Água</option>
+      </select>
+    </label>
+    <div class="two">
+      <label>Data <input id="fDate" type="date"></label>
+      <label>Hora <input id="fTime" type="time"></label>
+    </div>
+    <div class="two">
+      <label id="lMin">Minutos <input id="fMin" type="number" inputmode="numeric" min="0" max="300"></label>
+      <label id="lMl">ml <input id="fMl" type="number" inputmode="numeric" min="0"></label>
+    </div>
+    <p class="err" id="fErr" role="alert"></p>
+    <div class="two">
+      <button class="ghost" id="fCancel" type="button">Cancelar</button>
+      <button class="save" type="submit">Salvar</button>
+    </div>
+    <button class="danger" id="fDelete" type="button">Apagar registro</button>
+  </form>
+</dialog>
+
+<h2>Gráficos</h2>
+<div class="range" id="range" role="group" aria-label="Período dos gráficos">
+  <button type="button" data-days="3">3d</button><button type="button" data-days="5">5d</button><button type="button" data-days="15">15d</button><button type="button" data-days="30">30d</button>
 </div>
+<div class="card chartCard">
+  <h3>Horários das mamadas</h3>
+  <div id="chartDots"></div>
+  <div class="legend"><span class="dot" style="background:var(--c-left);margin-left:0"></span>Esquerdo<span class="dot" style="background:var(--c-right)"></span>Direito</div>
+</div>
+<div class="card chartCard">
+  <h3>Minutos de mamada por dia</h3>
+  <div id="chartNurse"></div>
+  <div class="legend"><span class="dot" style="background:var(--c-left);margin-left:0"></span>Esquerdo<span class="dot" style="background:var(--c-right)"></span>Direito</div>
+</div>
+<div class="card chartCard"><h3>Leite extraído (ml)</h3><div id="chartPump"></div></div>
+<div class="card chartCard"><h3>Água (ml)</h3><div id="chartWater"></div></div>
 
-<h2>Today's entries</h2>
-<div class="card"><ul id="list"></ul></div>
-
-<h2>Minutes nursing, last 7 days</h2>
-<div class="card"><div class="chart" id="chartNurse"></div>
-  <div class="legend"><span class="dot" style="background:var(--left);margin-left:0"></span>Left<span class="dot" style="background:var(--right)"></span>Right</div></div>
-
-<h2>Pumped milk (ml), last 7 days</h2>
-<div class="card"><div class="chart" id="chartPump"></div></div>
-
-<h2>Water (ml), last 7 days</h2>
-<div class="card"><div class="chart" id="chartWater"></div></div>
-
-<h2>Backup</h2>
+<h2>Cópia de segurança</h2>
 <div class="card">
-  <div style="font-size:.85rem;color:var(--mute);margin-bottom:10px">Save your log as a CSV file (opens in Numbers, Excel or Sheets), or load one back in. Importing adds entries and never deletes what is already here.</div>
+  <div style="font-size:.85rem;color:var(--mute);margin-bottom:10px">Salve o registro num arquivo CSV (abre no Excel ou no Google Planilhas) ou carregue um de volta. Importar só adiciona registros, nunca apaga o que já está aqui.</div>
   <div class="grid">
-    <button class="save" id="bExport" type="button">Export</button>
-    <button class="save" id="bImport" type="button">Import</button>
+    <button class="save" id="bExport" type="button">Exportar</button>
+    <button class="save" id="bImport" type="button">Importar</button>
   </div>
   <input id="importFile" type="file" accept=".csv,.json,text/csv,application/json" hidden>
 </div>
 
-<h2>Tag links</h2>
+<h2>Links das etiquetas</h2>
 <div class="card">
-  <div style="font-size:.85rem;color:var(--mute);margin-bottom:8px">Write one of these links to each NFC tag.</div>
+  <div style="font-size:.85rem;color:var(--mute);margin-bottom:8px">Grave um destes links em cada etiqueta NFC.</div>
   <div id="links"></div>
 </div>
+
+<button class="themeBtn" id="bTheme" type="button"></button>
 </main>
 <div class="toast" id="toast" hidden></div>
 
 <script>
+
 /* ---------- 1. Storage ----------
    Everything is saved in the phone's browser (localStorage).
    Each entry: {id, type:'left'|'right'|'pump'|'water', start, min, ml} */
-var WATER_ML = 900;                 // how much one water tap adds
+var WATER_ML = 250;                 // how much one water tap adds
 var KEY = 'babylog.entries', TKEY = 'babylog.timer';
 var memory = {};                    // fallback if storage is blocked
 
@@ -148,116 +343,221 @@ function stopTimer(){
 function toggleSide(side){
   var wasSame = timer && timer.side === side;
   var done = stopTimer();
-  if(wasSame){ toast(cap(side) + ' saved: ' + done.min + ' min'); }
+  if(wasSame){ toast(cap(SIDE[side]) + ' salvo: ' + done.min + ' min'); }
   else { timer = {side: side, start: Date.now()}; save(TKEY, timer);
-         toast((done ? cap(done.side) + ' saved: ' + done.min + ' min. ' : '') + cap(side) + ' started'); }
+         toast((done ? cap(SIDE[done.side]) + ' salvo: ' + done.min + ' min. ' : '') + cap(SIDE[side]) + ' iniciado'); }
   render();
 }
-function addWater(){ addEntry({type:'water', start: Date.now(), ml: WATER_ML}); toast('+' + WATER_ML + ' ml water'); render(); }
-function showPumpForm(){ document.getElementById('pumpForm').hidden = false; document.getElementById('pMl').focus(); }
+function addWater(){
+  var e = {type:'water', start: Date.now(), ml: WATER_ML};
+  addEntry(e); render();
+  toast('+' + WATER_ML + ' ml de água', function(){ removeEntry(entries, e); save(KEY, entries); render(); toast('Água desfeita'); });
+}
+/* Stops the running feed without saving it (for a tap by mistake). */
+function cancelTimer(){ timer = null; save(TKEY, null); render(); toast('Mamada cancelada'); }
+function showPumpForm(){ openSheet(null, 'pump'); document.getElementById('fMl').focus(); }
 
 /* ---------- 3. Helpers ---------- */
 function cap(s){ return s.charAt(0).toUpperCase() + s.slice(1); }
-function dayKey(t){ var d = new Date(t); return d.getFullYear() + '-' + (d.getMonth()+1) + '-' + d.getDate(); }
-function fmtTime(t){ return new Date(t).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}); }
+function fmtTime(t){ return new Date(t).toLocaleTimeString('pt-BR', {hour:'2-digit', minute:'2-digit'}); }
 function sum(list, f){ return list.reduce(function(a,e){ return a + (f(e) || 0); }, 0); }
-function toast(msg){
+/* toast(msg) shows a short message; toast(msg, undo) adds a "Desfazer" button and stays a bit longer. */
+function toast(msg, undo){
   var t = document.getElementById('toast'); t.textContent = msg; t.hidden = false;
-  clearTimeout(toast.h); toast.h = setTimeout(function(){ t.hidden = true; }, 3500);
+  if(undo){
+    var b = document.createElement('button'); b.type = 'button'; b.textContent = 'Desfazer';
+    b.onclick = function(){ t.hidden = true; clearTimeout(toast.h); undo(); };
+    t.appendChild(b);
+  }
+  clearTimeout(toast.h); toast.h = setTimeout(function(){ t.hidden = true; }, undo ? 5000 : 3500);
 }
 
 /* ---------- 4. Drawing the page ---------- */
-var COLORS = {left:'var(--left)', right:'var(--right)', pump:'var(--pump)', water:'var(--water)'};
-var NAMES = {left:'Left breast', right:'Right breast', pump:'Pumped', water:'Water'};
+var COLORS = {left:'var(--c-left)', right:'var(--c-right)', pump:'var(--c-pump)', water:'var(--c-water)'};
+var NAMES = {left:'Peito esquerdo', right:'Peito direito', pump:'Leite extraído', water:'Água'};
 
 function renderToday(){
   var today = entries.filter(function(e){ return dayKey(e.start) === dayKey(Date.now()); });
-  var nursing = today.filter(function(e){ return e.type==='left' || e.type==='right'; });
-  document.getElementById('sFeeds').textContent = nursing.length;
-  document.getElementById('sMin').textContent = sum(nursing, function(e){return e.min;});
-  document.getElementById('sPump').textContent = sum(today.filter(function(e){return e.type==='pump';}), function(e){return e.ml;});
-  document.getElementById('sWater').textContent = sum(today.filter(function(e){return e.type==='water';}), function(e){return e.ml;});
-
   var ul = document.getElementById('list'); ul.innerHTML = '';
-  if(!today.length){ ul.innerHTML = '<li class="empty">No entries yet today.</li>'; return; }
+  if(!today.length){ ul.innerHTML = '<li class="empty">Nenhum registro hoje.</li>'; return; }
   today.slice().sort(function(a,b){ return b.start - a.start; }).forEach(function(e){
     var li = document.createElement('li');
     var detail = e.type==='pump' ? ((e.min ? e.min + ' min, ' : '') + e.ml + ' ml')
                : e.type==='water' ? e.ml + ' ml' : e.min + ' min';
     li.innerHTML = '<span class="tag" style="background:' + COLORS[e.type] + '"></span>' +
       '<span class="what">' + NAMES[e.type] + '<small>' + fmtTime(e.start) + ' · ' + detail + '</small></span>' +
-      '<button class="del" aria-label="Delete entry">×</button>';
-    li.querySelector('.del').onclick = function(){
-      entries = entries.filter(function(x){ return x.id !== e.id; }); save(KEY, entries); render();
-    };
+      '<button class="edit" type="button">editar</button>';
+    li.querySelector('.edit').onclick = function(){ openSheet(e); };
     ul.appendChild(li);
   });
 }
 
-/* Draws a 7-day bar chart. parts = list of {type, value(entry)} stacked in order. */
-function drawChart(elId, types, valueOf){
-  var el = document.getElementById(elId); el.innerHTML = '';
-  var days = [];
-  for(var i = 6; i >= 0; i--){ var d = new Date(); d.setDate(d.getDate() - i); days.push(d); }
-  var data = days.map(function(d){
-    var key = dayKey(d.getTime());
-    var parts = types.map(function(t){
-      return sum(entries.filter(function(e){ return e.type === t && dayKey(e.start) === key; }), valueOf);
-    });
-    return {label: d.toLocaleDateString([], {weekday:'narrow'}), parts: parts, total: sum(parts, function(x){return x;})};
-  });
-  var max = Math.max.apply(null, data.map(function(x){return x.total;}).concat([1]));
-  data.forEach(function(x){
-    var col = document.createElement('div'); col.className = 'col';
-    var bar = '';
-    x.parts.forEach(function(v, i){
-      if(v > 0) bar += '<div style="height:' + (v / max * 80) + 'px;background:' + COLORS[types[i]] + '"></div>';
-    });
-    col.innerHTML = '<div class="val">' + (x.total || '') + '</div><div class="bar">' + bar + '</div><div class="day">' + x.label + '</div>';
-    el.appendChild(col);
-  });
+/* ---------- Charts (SVG drawn by hand) ----------
+   All charts share one period (3, 5, 15 or 30 days), remembered in babylog.range. */
+var RANGE_KEY = 'babylog.range';
+var range = [3, 5, 15, 30].indexOf(load(RANGE_KEY, 5)) > -1 ? load(RANGE_KEY, 5) : 5;
+var W = 320;                               // viewBox width; the SVG stretches to the card
+
+function dayLabel(ms, i, days){
+  var d = new Date(ms);
+  if(days <= 5) return d.toLocaleDateString('pt-BR', {weekday:'short'}).replace('.', '') + ' ' + d.getDate();
+  return (days - 1 - i) % 5 === 0 ? d.getDate() + '/' + (d.getMonth() + 1) : '';
+}
+function xLabels(starts, x, y){
+  return starts.map(function(ms, i){
+    var t = dayLabel(ms, i, starts.length);
+    return t ? '<text x="' + x(i) + '" y="' + y + '" font-size="10" text-anchor="middle">' + t + '</text>' : '';
+  }).join('');
 }
 
-function renderTimer(){
-  var box = document.getElementById('timerBox');
+/* Stacked bars: series[day][type], one colour per type, total above each bar. */
+function drawBars(el, series, types){
+  var H = 150, top = 16, bottom = 22, plotH = H - top - bottom, n = series.length, col = W / n;
+  var totals = series.map(function(r){ return r.reduce(function(a, b){ return a + b; }, 0); });
+  var max = Math.max.apply(null, totals.concat([1]));
+  var x = function(i){ return col * i + col / 2; };
+  var svg = '<line class="grid" x1="0" x2="' + W + '" y1="' + (top + plotH) + '" y2="' + (top + plotH) + '"/>';
+  series.forEach(function(r, i){
+    var y = top + plotH, bw = Math.max(3, col * 0.62);
+    r.forEach(function(v, t){
+      if(!v) return;
+      var h = v / max * plotH; y -= h;
+      svg += '<rect x="' + (x(i) - bw / 2) + '" y="' + y + '" width="' + bw + '" height="' + h + '" rx="' + Math.min(4, bw / 3) +
+        '" style="fill:' + COLORS[types[t]] + '"/>';
+    });
+    if(totals[i] && n <= 15) svg += '<text x="' + x(i) + '" y="' + (y - 4) + '" font-size="10" text-anchor="middle">' + totals[i] + '</text>';
+  });
+  svg += xLabels(dayStarts(n, Date.now()), x, H - 6);
+  el.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img">' + svg + '</svg>';
+}
+
+/* Dots: one per feed, day across, hour of day up (0h at the bottom, 24h at the top). */
+function drawDots(el, points, days){
+  var H = 230, left = 28, top = 8, bottom = 22, plotH = H - top - bottom, col = (W - left) / days;
+  var x = function(i){ return left + col * i + col / 2; };
+  var y = function(h){ return top + (24 - h) / 24 * plotH; };
+  var r = days <= 5 ? 5.5 : days <= 15 ? 4.5 : 3.5;
+  var svg = '';
+  [0, 6, 12, 18, 24].forEach(function(h){
+    svg += '<line class="grid" x1="' + left + '" x2="' + W + '" y1="' + y(h) + '" y2="' + y(h) + '"/>' +
+      '<text x="' + (left - 6) + '" y="' + (y(h) + 3.5) + '" font-size="10" text-anchor="end">' + h + 'h</text>';
+  });
+  points.forEach(function(p){
+    svg += '<circle cx="' + x(p.day) + '" cy="' + y(p.hour) + '" r="' + r + '" style="fill:' + COLORS[p.type] + ';stroke:var(--card);stroke-width:1"/>';
+  });
+  svg += xLabels(dayStarts(days, Date.now()), x, H - 6);
+  el.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Horários das mamadas">' + svg + '</svg>';
+}
+
+function renderCharts(){
+  var now = Date.now();
+  Array.prototype.forEach.call(document.querySelectorAll('#range button'), function(b){
+    b.setAttribute('aria-pressed', String(Number(b.dataset.days) === range));
+  });
+  drawDots(document.getElementById('chartDots'), feedPoints(entries, range, now), range);
+  drawBars(document.getElementById('chartNurse'), sumByDay(entries, ['left','right'], 'min', range, now), ['left','right']);
+  drawBars(document.getElementById('chartPump'), sumByDay(entries, ['pump'], 'ml', range, now), ['pump']);
+  drawBars(document.getElementById('chartWater'), sumByDay(entries, ['water'], 'ml', range, now), ['water']);
+}
+document.getElementById('range').onclick = function(ev){
+  var d = Number(ev.target.dataset && ev.target.dataset.days);
+  if(!d) return;
+  range = d; save(RANGE_KEY, d); renderCharts();
+};
+
+var SIDE = {left:'esquerdo', right:'direito'};
+
+/* Top of the page: today's totals, then either the running timer or the last feed. Runs every second. */
+function renderTop(){
+  var now = Date.now(), t = todayTotals(entries, now);
+  document.getElementById('sMin').textContent = t.min;
+  document.getElementById('sPump').textContent = t.pump;
+  document.getElementById('sWater').textContent = t.water;
   document.getElementById('bLeft').classList.toggle('active', !!timer && timer.side==='left');
   document.getElementById('bRight').classList.toggle('active', !!timer && timer.side==='right');
-  if(!timer){ box.hidden = true; return; }
-  box.hidden = false;
-  document.getElementById('timerSide').textContent = cap(timer.side) + ' breast, tap again to stop';
-  var s = Math.floor((Date.now() - timer.start) / 1000);
-  document.getElementById('timerClock').textContent =
-    String(Math.floor(s/60)).padStart(2,'0') + ':' + String(s%60).padStart(2,'0');
+  var el = document.getElementById('lastText'), f = timer ? null : lastFeed(entries, now);
+  document.getElementById('bCancel').hidden = !timer;
+  document.getElementById('bLeft').classList.toggle('next', !!f && f.next === 'left');
+  document.getElementById('bRight').classList.toggle('next', !!f && f.next === 'right');
+  if(timer){
+    var s = Math.floor((now - timer.start) / 1000);
+    el.innerHTML = cap(SIDE[timer.side]) + ' · <span class="clock">' + pad(Math.floor(s/60)) + ':' + pad(s%60) +
+      '</span> · toque de novo para parar';
+    return;
+  }
+  var sides = f && f.prev ? SIDE[f.prev] + ' → ' + SIDE[f.side] : f && SIDE[f.side];
+  el.innerHTML = f ? 'Última: <b>' + sides + '</b>, há ' + fmtAgo(f.ago) + ' · começar pelo <b>' + SIDE[f.next] + '</b>' : '';
 }
 
 function render(){
-  renderToday(); renderTimer();
-  drawChart('chartNurse', ['left','right'], function(e){return e.min;});
-  drawChart('chartPump', ['pump'], function(e){return e.ml;});
-  drawChart('chartWater', ['water'], function(e){return e.ml;});
+  renderToday(); renderTop();
+  renderCharts();
 }
 
 /* ---------- 5. Buttons and NFC links ---------- */
 document.getElementById('bLeft').onclick = function(){ toggleSide('left'); };
 document.getElementById('bRight').onclick = function(){ toggleSide('right'); };
 document.getElementById('bWater').onclick = addWater;
-document.getElementById('bPump').onclick = showPumpForm;
-document.getElementById('pumpForm').onsubmit = function(ev){
+document.getElementById('bCancel').onclick = cancelTimer;
+/* ---------- Edit / add sheet ----------
+   One sheet for both: openSheet(entry) edits it, openSheet(null, type) adds a new entry at the current time. */
+var editing = null;
+function toInputs(ms){
+  var d = new Date(ms);
+  return {date: d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate()), time: pad(d.getHours()) + ':' + pad(d.getMinutes())};
+}
+function sheetFields(){
+  var type = document.getElementById('fType').value;
+  document.getElementById('lMin').hidden = type === 'water';
+  document.getElementById('lMl').hidden = type === 'left' || type === 'right';
+}
+function openSheet(e, type){
+  editing = e;
+  var v = toInputs(e ? e.start : Date.now());
+  document.getElementById('sheetTitle').textContent = e ? 'Editar registro' : 'Novo registro';
+  document.getElementById('fType').value = e ? e.type : (type || 'left');
+  document.getElementById('fDate').value = v.date;
+  document.getElementById('fTime').value = v.time;
+  document.getElementById('fMin').value = e && e.min ? e.min : '';
+  document.getElementById('fMl').value = e && e.ml ? e.ml : '';
+  document.getElementById('fErr').textContent = '';
+  document.getElementById('fDelete').hidden = !e;
+  sheetFields();
+  document.getElementById('sheet').showModal();
+}
+function closeSheet(){ document.getElementById('sheet').close(); editing = null; }
+document.getElementById('fType').onchange = sheetFields;
+document.getElementById('fCancel').onclick = closeSheet;
+document.getElementById('bAdd').onclick = function(){ openSheet(null); };
+document.getElementById('sheetForm').onsubmit = function(ev){
   ev.preventDefault();
-  var ml = parseInt(document.getElementById('pMl').value, 10);
-  var min = parseInt(document.getElementById('pMin').value, 10);
-  if(!ml){ toast('Enter the amount in ml'); return; }
-  addEntry({type:'pump', start: Date.now(), min: min || 0, ml: ml});
-  document.getElementById('pumpForm').reset(); document.getElementById('pumpForm').hidden = true;
-  toast('Pumped ' + ml + ' ml saved'); render();
+  var date = document.getElementById('fDate').value, time = document.getElementById('fTime').value;
+  var e = normalizeEntry({
+    type: document.getElementById('fType').value,
+    start: date && time ? new Date(date + 'T' + time).getTime() : NaN,
+    min: document.getElementById('fMin').value, ml: document.getElementById('fMl').value
+  });
+  var err = validateEntry(e);
+  if(err){ document.getElementById('fErr').textContent = err; return; }
+  if(editing){
+    updateEntry(entries, editing, e);
+    save(KEY, entries); toast('Registro atualizado');
+  } else { addEntry(e); toast('Registro adicionado'); }
+  closeSheet(); render();
 };
+document.getElementById('fDelete').onclick = function(){
+  if(!editing || !confirm('Apagar este registro?')) return;
+  removeEntry(entries, editing); save(KEY, entries);
+  closeSheet(); render(); toast('Registro apagado');
+};
+
+document.getElementById('bPump').onclick = showPumpForm;
 
 /* ---------- Backup: export and import (CSV) ----------
    CSV is a plain table you can open in Numbers, Excel or Google Sheets.
    Columns: date, time, type, minutes, ml.  If your spreadsheet shows everything
    in one column, change CSV_SEP to ';' (Portuguese Excel prefers that). */
 var CSV_SEP = ',';
-function pad(n){ return String(n).padStart(2, '0'); }
 
 document.getElementById('bExport').onclick = function(){
   var rows = entries.slice().sort(function(a, b){ return a.start - b.start; }).map(function(e){
@@ -272,31 +572,8 @@ document.getElementById('bExport').onclick = function(){
   a.download = 'babylog-' + new Date().toISOString().slice(0, 10) + '.csv';
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
-  toast('Exported ' + entries.length + ' entries');
+  toast(entries.length + ' registros exportados');
 };
-
-/* Turns file text into a list of {type, start, min, ml}. Reads CSV (and the older JSON backup). */
-function parseBackup(text){
-  text = text.replace(/^\ufeff/, '').trim();
-  if(text.charAt(0) === '{' || text.charAt(0) === '['){
-    var data = JSON.parse(text);
-    return (Array.isArray(data) ? data : data.entries).map(function(e){ return {type: e.type, start: e.start, min: e.min, ml: e.ml}; });
-  }
-  var lines = text.split(/\r?\n/).filter(function(l){ return l.trim(); });
-  var sep = lines[0].indexOf(';') > -1 ? ';' : ',';
-  var head = lines[0].toLowerCase().split(sep).map(function(h){ return h.trim(); });
-  var col = {}; ['date','time','type','minutes','ml'].forEach(function(n){ col[n] = head.indexOf(n); });
-  if(col.date < 0 || col.time < 0 || col.type < 0) throw new Error('missing columns');
-  return lines.slice(1).map(function(l){
-    var c = l.split(sep).map(function(x){ return x.trim(); });
-    var d = c[col.date].split('-').map(Number), t = c[col.time].split(':').map(Number);
-    return {type: c[col.type].toLowerCase(), start: new Date(d[0], d[1]-1, d[2], t[0], t[1]).getTime(),
-            min: col.minutes > -1 ? c[col.minutes] : 0, ml: col.ml > -1 ? c[col.ml] : 0};
-  });
-}
-
-/* Entries are matched by type + minute, so importing the same file twice adds nothing. */
-function entryKey(e){ return e.type + '|' + Math.floor(e.start / 60000); }
 
 document.getElementById('bImport').onclick = function(){ document.getElementById('importFile').click(); };
 document.getElementById('importFile').onchange = function(ev){
@@ -315,8 +592,8 @@ document.getElementById('importFile').onchange = function(ev){
         added++;
       });
       save(KEY, entries); render();
-      toast('Imported ' + added + ' new entries');
-    } catch(err){ toast('That file is not a Baby Log backup'); }
+      toast(added + ' registros novos importados');
+    } catch(err){ toast('Este arquivo não é uma cópia do Baby Log'); }
     ev.target.value = '';
   };
   reader.readAsText(file);
@@ -337,8 +614,31 @@ document.getElementById('links').innerHTML = ['left','right','pump','water'].map
   return '<div><b>' + NAMES[a] + '</b></div><div class="link">' + base + '?a=' + a + '</div>';
 }).join('');
 
+/* ---------- 6. Theme button ----------
+   The theme is set in <head> already; this keeps it right while the page stays open. */
+function applyTheme(){
+  var theme = activeTheme(readOverride(), Date.now());
+  document.documentElement.dataset.theme = theme;
+  document.getElementById('metaScheme').content = theme;
+  document.getElementById('metaColor').content = theme === 'dark' ? '#221A1D' : '#FBF6EE';
+  document.getElementById('bTheme').textContent = theme === 'dark'
+    ? '☀ Mudar para claro · auto às 7h' : '☾ Mudar para escuro · auto às 20h';
+}
+document.getElementById('bTheme').onclick = function(){
+  var now = Date.now(), theme = activeTheme(readOverride(), now) === 'dark' ? 'light' : 'dark';
+  save(THEME_KEY, {theme: theme, until: nextSwitch(now)});
+  applyTheme();
+};
+document.addEventListener('visibilitychange', function(){ if(!document.hidden){ applyTheme(); render(); } });
+
+applyTheme();
 render();
-setInterval(renderTimer, 1000);
+setInterval(renderTop, 1000);
+var shownDay = dayKey(Date.now());
+setInterval(function(){                    // every minute: theme, and a full redraw after midnight
+  applyTheme();
+  if(dayKey(Date.now()) !== shownDay){ shownDay = dayKey(Date.now()); render(); }
+}, 60000);
 </script>
 </body>
 </html>
