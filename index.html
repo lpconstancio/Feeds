@@ -230,6 +230,33 @@ input,select{font:inherit;padding:12px;border-radius:14px;border:1px solid var(-
 .toast[hidden]{display:none}
 .toast button{margin-left:12px;border:0;background:none;color:var(--hero);font-weight:700;text-decoration:underline;min-height:44px;padding:0 6px}
 .empty{color:var(--mute);text-align:center;padding:12px 0}
+/* Full-screen timer: darker than the app at night so the screen lights up little. */
+.timerSheet{--ts-bg:#F7EEE6;--ts-ink:#3D2B33;--ts-mute:#6E5763;--ts-track:#F1E5DC;--ts-ring:#EE9FB2;--ts-title:#A8475F;
+  --ts-skin:#F6D9C6;--ts-cheek:#EE9FB2;--ts-heart:#E58AA1}
+[data-theme=dark] .timerSheet{--ts-bg:#1A1316;--ts-ink:#F2E4DE;--ts-mute:#B49AA3;--ts-track:#3A2D32;--ts-ring:#E79AAE;--ts-title:#E79AAE;
+  --ts-skin:#E8C3AE;--ts-cheek:#E79AAE;--ts-heart:#E79AAE}
+.timerSheet.right{--ts-ring:var(--c-right);--ts-title:var(--c-right)}
+.timerSheet{width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;padding:0;background:var(--ts-bg);color:var(--ts-ink)}
+.timerSheet[open]{display:flex;flex-direction:column;align-items:center;text-align:center;
+  padding:calc(18px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom))}
+.timerSheet::backdrop{background:var(--bg)}
+.tsHead{position:relative;width:100%;max-width:440px}
+.tsHead h2{margin:14px 0 0;font-size:1.35rem;font-weight:600;text-transform:none;letter-spacing:0;color:var(--ts-title)}
+.tsMin{position:absolute;top:0;right:0;width:48px;height:48px;border-radius:50%;border:0;background:var(--ts-track);color:var(--ts-mute);
+  display:flex;align-items:center;justify-content:center}
+.tsMid{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%}
+.tsRing{position:relative;width:min(82vw,340px);aspect-ratio:1}
+.tsRing svg{position:absolute;inset:0;width:100%;height:100%}
+.tsRing .in{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+#tsTime{font-size:min(19vw,76px);font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em;line-height:1}
+#tsSub{font-size:1rem;margin-top:10px;color:var(--ts-mute)}
+.tsActs{width:100%;max-width:440px;display:grid;gap:12px}
+.tsActs .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+#tsStop{min-height:72px;border:0;border-radius:22px;background:var(--primary);color:var(--on-primary);font-size:1.15rem;font-weight:700}
+#tsSwap,#tsCancel{min-height:56px;border-radius:18px;font-weight:600;border:0}
+#tsSwap.left{background:var(--left);color:var(--on-left)} #tsSwap.right{background:var(--right);color:var(--on-right)}
+#tsCancel{background:none;color:var(--ts-mute);border:1px solid var(--ts-track)}
+.last.running #lastText{cursor:pointer}
 </style>
 </head>
 <body>
@@ -280,6 +307,29 @@ input,select{font:inherit;padding:12px;border-radius:14px;border:1px solid var(-
     </div>
     <button class="danger" id="fDelete" type="button">Apagar registro</button>
   </form>
+</dialog>
+
+<dialog class="timerSheet" id="timerSheet" aria-labelledby="tsSide">
+  <div class="tsHead">
+    <h2 id="tsSide"></h2>
+    <button class="tsMin" id="tsMin" type="button" aria-label="Minimizar">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </div>
+  <div class="tsMid">
+    <div class="tsRing">
+      <svg viewBox="0 0 320 320" aria-hidden="true">
+        <circle cx="160" cy="160" r="148" fill="none" stroke="var(--ts-track)" stroke-width="14"/>
+        <circle id="tsArc" cx="160" cy="160" r="148" fill="none" stroke="var(--ts-ring)" stroke-width="14" stroke-linecap="round"
+          stroke-dasharray="929.9" stroke-dashoffset="929.9" transform="rotate(-90 160 160)"/>
+      </svg>
+      <div class="in"><b id="tsTime">00:00</b><small id="tsSub"></small></div>
+    </div>
+  </div>
+  <div class="tsActs">
+    <button id="tsStop" type="button">Parar e salvar</button>
+    <div class="row"><button id="tsSwap" type="button"></button><button id="tsCancel" type="button">Cancelar</button></div>
+  </div>
 </dialog>
 
 <h2>Gráficos</h2>
@@ -338,6 +388,7 @@ function save(key, value){
 }
 var entries = load(KEY, []);
 var timer = load(TKEY, null);       // {side, start} while a feed is running
+var ts = document.getElementById('timerSheet'), wake = null;
 
 /* ---------- 2. Actions ---------- */
 function addEntry(e){ e.id = Date.now() + Math.random(); entries.push(e); save(KEY, entries); }
@@ -357,6 +408,7 @@ function toggleSide(side){
   else { timer = {side: side, start: Date.now()}; save(TKEY, timer);
          toast((done ? cap(SIDE[done.side]) + ' salvo: ' + done.min + ' min. ' : '') + cap(SIDE[side]) + ' iniciado'); }
   render();
+  if(timer) openTimerSheet(); else closeTimerSheet();
 }
 function addWater(){
   var e = {type:'water', start: Date.now(), ml: WATER_ML};
@@ -364,7 +416,7 @@ function addWater(){
   toast('+' + WATER_ML + ' ml de água', function(){ removeEntry(entries, e); save(KEY, entries); render(); toast('Água desfeita'); });
 }
 /* Stops the running feed without saving it (for a tap by mistake). */
-function cancelTimer(){ timer = null; save(TKEY, null); render(); toast('Mamada cancelada'); }
+function cancelTimer(){ timer = null; save(TKEY, null); closeTimerSheet(); render(); toast('Mamada cancelada'); }
 function showPumpForm(){ openSheet(null, 'pump'); document.getElementById('fMl').focus(); }
 
 /* ---------- 3. Helpers ---------- */
@@ -487,6 +539,7 @@ function renderTop(){
   document.getElementById('bRight').classList.toggle('active', !!timer && timer.side==='right');
   var el = document.getElementById('lastText'), f = timer ? null : lastFeed(entries, now);
   document.getElementById('bCancel').hidden = !timer;
+  document.getElementById('last').classList.toggle('running', !!timer);
   document.getElementById('bLeft').classList.toggle('next', !!f && f.next === 'left');
   document.getElementById('bRight').classList.toggle('next', !!f && f.next === 'right');
   if(timer){
@@ -609,6 +662,38 @@ document.getElementById('importFile').onchange = function(ev){
   reader.readAsText(file);
 };
 
+/* ---------- Full-screen timer ----------
+   Opens when a feed starts; keeps the screen on while it is open (Wake Lock; skipped where unsupported). */
+var OTHER = {left:'right', right:'left'};
+function keepAwake(){
+  if(!navigator.wakeLock || !ts.open) return;
+  navigator.wakeLock.request('screen').then(function(l){ wake = l; }, function(){});
+}
+function renderTimerSheet(){
+  if(!timer) return;
+  var ms = Date.now() - timer.start, s = Math.max(0, Math.floor(ms / 1000)), avg = avgFeed(entries, timer.side);
+  var d = new Date(timer.start), since = 'desde ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  ts.classList.toggle('right', timer.side === 'right');
+  document.getElementById('tsSide').textContent = 'Peito ' + SIDE[timer.side];
+  document.getElementById('tsTime').textContent = pad(Math.floor(s/60)) + ':' + pad(s%60);
+  document.getElementById('tsSub').textContent = avg ? 'média ' + avg + ' min · ' + since : since;
+  document.getElementById('tsArc').setAttribute('stroke-dashoffset', (929.9 * (1 - ringFraction(ms, avg))).toFixed(1));
+  var sw = document.getElementById('tsSwap');
+  sw.className = OTHER[timer.side]; sw.textContent = 'Trocar p/ ' + SIDE[OTHER[timer.side]];
+}
+function openTimerSheet(){
+  if(!timer) return;
+  renderTimerSheet();
+  if(!ts.open){ ts.showModal(); keepAwake(); }
+}
+function closeTimerSheet(){ if(ts.open) ts.close(); }
+ts.addEventListener('close', function(){ if(wake){ wake.release().catch(function(){}); wake = null; } });
+document.getElementById('tsStop').onclick = function(){ if(timer) toggleSide(timer.side); };
+document.getElementById('tsSwap').onclick = function(){ if(timer) toggleSide(OTHER[timer.side]); };
+document.getElementById('tsCancel').onclick = cancelTimer;
+document.getElementById('tsMin').onclick = closeTimerSheet;
+document.getElementById('lastText').onclick = openTimerSheet;
+
 /* A tag link looks like  .../feeds/?a=left  . Read the action once, then
    remove it from the address so a page refresh does not repeat it. */
 var action = new URLSearchParams(location.search).get('a');
@@ -618,6 +703,7 @@ if(action){
   else if(action==='water') addWater();
   else if(action==='pump') showPumpForm();
 }
+openTimerSheet();                           // reopened with a feed running → back to the big timer
 
 var base = location.origin + location.pathname;
 document.getElementById('links').innerHTML = ['left','right','pump','water'].map(function(a){
@@ -639,11 +725,11 @@ document.getElementById('bTheme').onclick = function(){
   save(THEME_KEY, {theme: theme, until: nextSwitch(now)});
   applyTheme();
 };
-document.addEventListener('visibilitychange', function(){ if(!document.hidden){ applyTheme(); render(); } });
+document.addEventListener('visibilitychange', function(){ if(!document.hidden){ applyTheme(); render(); keepAwake(); } });
 
 applyTheme();
 render();
-setInterval(renderTop, 1000);
+setInterval(function(){ renderTop(); if(ts.open) renderTimerSheet(); }, 1000);
 var shownDay = dayKey(Date.now());
 setInterval(function(){                    // every minute: theme, and a full redraw after midnight
   applyTheme();
