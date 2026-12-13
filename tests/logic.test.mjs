@@ -197,3 +197,23 @@ test('removeEntry deletes only the chosen object even when ids repeat', () => {
   assert.equal(list.length, 1);
   assert.equal(list[0], a);
 });
+
+// ---- Full-screen timer: ring until the average ----
+test('avgFeed is null with fewer than 3 feeds on that side', () => {
+  const e = [{ type: 'left', start: 1, min: 10 }, { type: 'left', start: 2, min: 12 }, { type: 'right', start: 3, min: 30 }];
+  assert.equal(L.avgFeed(e, 'left'), null);
+});
+
+test('avgFeed averages the last 10 feeds of that side only', () => {
+  const e = [];
+  for (let i = 0; i < 12; i++) e.push({ type: 'left', start: i * 1000, min: i < 2 ? 99 : (i % 2 ? 10 : 20) });
+  e.push({ type: 'right', start: 50000, min: 60 }, { type: 'pump', start: 60000, min: 40, ml: 90 });
+  assert.equal(L.avgFeed(e, 'left'), 15);
+});
+
+test('ringFraction fills toward the average and never passes full', () => {
+  assert.equal(L.ringFraction(7.5 * 60000, 15), 0.5);
+  assert.equal(L.ringFraction(20 * 60000, 15), 1);
+  assert.equal(L.ringFraction(7.5 * 60000, null), 0.5);
+  assert.equal(L.ringFraction(-1000, 15), 0);
+});

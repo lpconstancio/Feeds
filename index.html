@@ -76,6 +76,16 @@ function lastFeed(entries, ms){
   return {side: last.type, ago: Math.max(0, Math.round((ms - end(last)) / 60000)),
           next: pair ? last.type : (last.type === 'left' ? 'right' : 'left'), prev: pair ? before.type : null};
 }
+/* Full-screen timer: average minutes of the last 10 feeds on that side (null with fewer than 3),
+   and how much of the ring to fill (15 min when there is no average yet; never more than full). */
+function avgFeed(entries, side){
+  var last = entries.filter(function(e){ return e.type === side; })
+    .sort(function(a, b){ return a.start - b.start; }).slice(-10);
+  if(last.length < 3) return null;
+  return Math.round(last.reduce(function(a, e){ return a + (Number(e.min) || 0); }, 0) / last.length);
+}
+function ringFraction(elapsedMs, avgMin){ return Math.min(1, Math.max(0, elapsedMs / ((avgMin || 15) * 60000))); }
+
 function fmtAgo(min){ return min < 60 ? min + ' min' : Math.floor(min / 60) + 'h' + pad(min % 60); }
 
 /* Edit sheet: keep only the fields that make sense for the type, as numbers. */
