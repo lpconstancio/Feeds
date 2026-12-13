@@ -446,6 +446,7 @@ function sum(list, f){ return list.reduce(function(a,e){ return a + (f(e) || 0);
 /* toast(msg) shows a short message; toast(msg, undo) adds a "Desfazer" button and stays a bit longer. */
 function toast(msg, undo){
   var t = document.getElementById('toast'); t.textContent = msg; t.hidden = false;
+  (ts.open ? ts : document.body).appendChild(t);   // a modal dialog covers anything outside it
   if(undo){
     var b = document.createElement('button'); b.type = 'button'; b.textContent = 'Desfazer';
     b.onclick = function(){ t.hidden = true; clearTimeout(toast.h); undo(); };
@@ -687,7 +688,7 @@ document.getElementById('importFile').onchange = function(ev){
 var OTHER = {left:'right', right:'left'};
 function keepAwake(){
   if(!navigator.wakeLock || !ts.open) return;
-  navigator.wakeLock.request('screen').then(function(l){ wake = l; }, function(){});
+  navigator.wakeLock.request('screen').then(function(l){ if(!ts.open || wake) l.release(); else wake = l; }, function(){});
 }
 function renderTimerSheet(){
   if(!timer) return;
@@ -707,7 +708,7 @@ function openTimerSheet(){
   if(!ts.open){ ts.showModal(); keepAwake(); }
 }
 function closeTimerSheet(){ if(ts.open) ts.close(); }
-ts.addEventListener('close', function(){ if(wake){ wake.release().catch(function(){}); wake = null; } });
+ts.addEventListener('close', function(){ document.body.appendChild(document.getElementById('toast')); if(wake){ wake.release().catch(function(){}); wake = null; } });
 document.getElementById('tsStop').onclick = function(){ if(timer) toggleSide(timer.side); };
 document.getElementById('tsSwap').onclick = function(){ if(timer) toggleSide(OTHER[timer.side]); };
 document.getElementById('tsCancel').onclick = cancelTimer;
@@ -723,7 +724,7 @@ if(action){
   else if(action==='water') addWater();
   else if(action==='pump') showPumpForm();
 }
-openTimerSheet();                           // reopened with a feed running → back to the big timer
+if(!document.getElementById('sheet').open) openTimerSheet();   // reopened with a feed running → back to the big timer
 
 var base = location.origin + location.pathname;
 document.getElementById('links').innerHTML = ['left','right','pump','water'].map(function(a){
@@ -745,7 +746,8 @@ document.getElementById('bTheme').onclick = function(){
   save(THEME_KEY, {theme: theme, until: nextSwitch(now)});
   applyTheme();
 };
-document.addEventListener('visibilitychange', function(){ if(!document.hidden){ applyTheme(); render(); keepAwake(); } });
+document.addEventListener('visibilitychange', function(){ if(!document.hidden){ entries = load(KEY, []); timer = load(TKEY, null); if(!timer) closeTimerSheet();
+  applyTheme(); render(); keepAwake(); } });
 
 applyTheme();
 render();
